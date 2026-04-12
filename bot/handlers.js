@@ -15,7 +15,7 @@ import {
 } from "../gsheets/index.js";
 import { sendPrintEmail, applyOptionsToPdf } from "../mail/index.js";
 import { validateFile } from "../pdf/validate.js";
-import { mergeImagesToPdf } from "../pdf/processor.js";
+import { mergeImagesToPdf, detectPdfIsGrayscale } from "../pdf/processor.js";
 import { generatePreview } from "../pdf/pdfUtils.js";
 import { fileExistsAsync } from "../utils/fs.js";
 
@@ -195,7 +195,7 @@ async function showWizardStep1(ctx) {
 
 async function showWizardStepCopies(ctx) {
   ctx.session.currentWizardStep = "copies";
-  const keyboard = Markup.inlineKeyboard([
+  const rows = [
     [
       Markup.button.callback("1", "wizard_copies_1"),
       Markup.button.callback("2", "wizard_copies_2"),
@@ -205,15 +205,16 @@ async function showWizardStepCopies(ctx) {
       Markup.button.callback("10", "wizard_copies_10"),
     ],
     [Markup.button.callback("🔢 Інше", "wizard_copies_other")],
-    [Markup.button.callback("⬅️ Назад", "wizard_start")],
-  ]);
+  ];
+  if (!ctx.session.currentFile?.isGrayscale) {
+    rows.push([Markup.button.callback("⬅️ Назад", "wizard_start")]);
+  }
+  const keyboard = Markup.inlineKeyboard(rows);
   const preview = await getLivePreview(ctx);
-  await editWizardStep(
-    ctx,
-    "Крок 2/2: Загальна кількість тиражу (копій):",
-    keyboard,
-    preview,
-  );
+  const title = ctx.session.currentFile?.isGrayscale
+    ? "Загальна кількість тиражу (копій):"
+    : "Крок 2/2: Загальна кількість тиражу (копій):";
+  await editWizardStep(ctx, title, keyboard, preview);
 }
 
 async function showWizardFork(ctx) {
@@ -424,13 +425,14 @@ export function registerHandlers(bot) {
             path: pending.path,
             name: pending.fileName,
             pages: result.basicParams.pages,
+            isGrayscale: result.basicParams.isGrayscale,
             preview: result.preview.toString("base64"),
             sourcePaths: null,
           };
           ctx.session.printSettings = {
             ...ctx.session.printSettings,
             copies: 1,
-            color: true,
+            color: !result.basicParams.isGrayscale,
             duplex: "Ні",
             pagesPerSheet: 1,
             copiesPerPage: 1,
@@ -606,11 +608,15 @@ export function registerHandlers(bot) {
           await fs.writeFile(newPath, mergeResult.pdf);
           cleanupFiles(oldPath);
 
-          const previewBuffer = await generatePreview(mergeResult.pdf);
+          const [previewBuffer, isGrayscale] = await Promise.all([
+            generatePreview(mergeResult.pdf),
+            detectPdfIsGrayscale(mergeResult.pdf),
+          ]);
 
           ctx.session.currentFile.path = newPath;
           ctx.session.currentFile.pages = mergeResult.pages;
           ctx.session.currentFile.preview = previewBuffer.toString("base64");
+          ctx.session.currentFile.isGrayscale = isGrayscale;
 
           // Видаляємо старе повідомлення майстра і залишаємось на поточному кроці
           if (ctx.session.lastWizardMsgId) {
@@ -691,6 +697,7 @@ export function registerHandlers(bot) {
         path: filePath,
         name: fileName,
         pages: result.basicParams.pages,
+        isGrayscale: result.basicParams.isGrayscale,
         preview: result.preview.toString("base64"),
         sourcePaths: isPhoto ? [filePath] : null, // Зберігаємо оригінал для фото
       };
@@ -698,7 +705,7 @@ export function registerHandlers(bot) {
       ctx.session.printSettings = {
         ...ctx.session.printSettings,
         copies: 1,
-        color: true,
+        color: !result.basicParams.isGrayscale,
         duplex: "Ні",
         pagesPerSheet: 1,
         copiesPerPage: 1,
@@ -774,6 +781,17 @@ export function registerHandlers(bot) {
 
   // --- WIZARD: STEP 1 - COLOR ---
   bot.action("wizard_start", async (ctx) => {
+    if (ctx.session.currentFile?.isGrayscale) {
+      ctx.session.printSettings = {
+        copies: 1,
+        color: false,
+        duplex: "Ні",
+        pagesPerSheet: 1,
+        copiesPerPage: 1,
+        type: ctx.session.printSettings?.type || "Служіння",
+      };
+      return showWizardStepCopies(ctx);
+    }
     await showWizardStep1(ctx);
   });
 
@@ -990,7 +1008,7 @@ export function registerHandlers(bot) {
     ctx.session.printSettings = {
       ...ctx.session.printSettings,
       copies: 1,
-      color: true,
+      color: !ctx.session.currentFile?.isGrayscale,
       duplex: "Ні",
       pagesPerSheet: 1,
     };
@@ -1197,13 +1215,14 @@ export function registerHandlers(bot) {
           path: pending.path,
           name: pending.fileName,
           pages: result.basicParams.pages,
+          isGrayscale: result.basicParams.isGrayscale,
           preview: result.preview.toString("base64"),
           sourcePaths: pending.isPhoto ? [pending.path] : null,
         };
         ctx.session.printSettings = {
           ...ctx.session.printSettings,
           copies: 1,
-          color: true,
+          color: !result.basicParams.isGrayscale,
           duplex: "Ні",
         };
 
@@ -1270,12 +1289,16 @@ export function registerHandlers(bot) {
       // Очищаємо ID повідомлення (фото видалимо після друку)
       ctx.session.lastMultiMsgId = null;
 
-      const previewBuffer = await generatePreview(mergeResult.pdf);
+      const [previewBuffer, isGrayscale] = await Promise.all([
+        generatePreview(mergeResult.pdf),
+        detectPdfIsGrayscale(mergeResult.pdf),
+      ]);
 
       ctx.session.currentFile = {
         path: filePath,
         name: fileName,
         pages: mergeResult.pages,
+        isGrayscale,
         preview: previewBuffer.toString("base64"),
         sourcePaths: ctx.session.multiImages.map((img) => img.path), // Зберігаємо шляхи до всіх фото
       };

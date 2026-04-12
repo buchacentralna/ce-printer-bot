@@ -143,6 +143,65 @@ export async function processPdf(fileBuffer, options = {}) {
 }
 
 /**
+ * Визначає, чи PDF є фактично сірошкальним.
+ * Рендерить сторінки через GS у RGB PNG (36 DPI) та перевіряє
+ * кожен піксель на відхилення R≈G≈B. Якщо жоден піксель жодної
+ * сторінки не має кольорового відхилення — документ сірошкальний.
+ */
+export async function detectPdfIsGrayscale(buffer) {
+  const uid = `${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  const tempDir = path.join(os.tmpdir(), `gs_colordet_${uid}`);
+  const tempIn = path.join(tempDir, "input.pdf");
+
+  await fs.mkdir(tempDir, { recursive: true });
+  await fs.writeFile(tempIn, buffer);
+
+  try {
+    const cmd = `gs -sDEVICE=png16m -r36 -dNOPAUSE -dBATCH -dQUIET -sOutputFile="${tempDir}/p_%d.png" "${tempIn}"`;
+    await execAsync(cmd);
+
+    const files = (await fs.readdir(tempDir))
+      .filter((f) => f.startsWith("p_") && f.endsWith(".png"))
+      .sort((a, b) => {
+        const na = parseInt(a.match(/\d+/)[0]);
+        const nb = parseInt(b.match(/\d+/)[0]);
+        return na - nb;
+      });
+
+    if (files.length === 0) return false;
+
+    const COLOR_THRESHOLD = 15;
+
+    for (const file of files) {
+      const { data, info } = await sharp(path.join(tempDir, file))
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+
+      for (let i = 0; i < data.length; i += info.channels) {
+        const r = data[i];
+        const g = data[i + 1];
+        const b = data[i + 2];
+        if (
+          Math.abs(r - g) > COLOR_THRESHOLD ||
+          Math.abs(r - b) > COLOR_THRESHOLD ||
+          Math.abs(g - b) > COLOR_THRESHOLD
+        ) {
+          return false;
+        }
+      }
+    }
+
+    return true;
+  } catch (err) {
+    console.warn("Color detection failed:", err.message);
+    Sentry.captureException(err);
+    return false;
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+}
+
+/**
  * Перетворює PDF у чорно-білий за допомогою Ghostscript.
  * Це найбільш надійний метод для векторів, тексту та зображень всередині PDF.
  */
