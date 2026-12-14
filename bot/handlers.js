@@ -12,12 +12,24 @@ import {
   isUserAuthorized,
   logPrintAction,
   getAdminsList,
+  grantTemporaryAccess,
+  revokeTemporaryAccess,
 } from "../gsheets/index.js";
 import { sendPrintEmail, applyOptionsToPdf } from "../mail/index.js";
 import { validateFile } from "../pdf/validate.js";
 import { mergeImagesToPdf, detectPdfIsGrayscale } from "../pdf/processor.js";
 import { generatePreview } from "../pdf/pdfUtils.js";
 import { fileExistsAsync } from "../utils/fs.js";
+
+import {
+  GUEST_HOURS,
+  describeUser,
+  hoursFromNow,
+  kyivIso,
+  kyivTime,
+  makeInvitePayload,
+  parseInvitePayload,
+} from "./guest.js";
 
 function getTempPath(fileName) {
   const safeName = fileName.replace(/[^a-z0-9.]/gi, "_");
@@ -331,7 +343,67 @@ async function renderCurrentWizardStep(ctx) {
   }
 }
 
+async function isAdmin(userId) {
+  return (await getAdminsList()).includes(userId.toString());
+}
+
+async function notifyAdmins(ctx, text, extra) {
+  for (const adminId of await getAdminsList()) {
+    await ctx.telegram.sendMessage(adminId, text, extra).catch((err) => {
+      console.error(`Failed to notify admin ${adminId}:`, err.message);
+    });
+  }
+}
+
+const requestAccessKeyboard = Markup.inlineKeyboard([
+  [Markup.button.callback("🙋 Попросити доступ", "access_request")],
+]);
+
+function denyAccess(ctx) {
+  if (ctx.callbackQuery) {
+    return ctx.answerCbQuery("У вас немає доступу. Надішліть /start, щоб попросити його.", {
+      show_alert: true,
+    });
+  }
+  return ctx.reply(
+    "На жаль, у вас немає доступу до цього бота. Можна попросити тимчасовий доступ в адміністратора.",
+    requestAccessKeyboard,
+  );
+}
+
+// Видає доступ і показує адмінам кнопку, щоб його забрати
+async function grantAndNotify(ctx, user, untilMs, how) {
+  const result = await grantTemporaryAccess(user.id, describeUser(user), kyivIso(untilMs), {
+    viaInvite: true,
+  });
+  if (result === "granted") {
+    await notifyAdmins(
+      ctx,
+      `👤 Гість отримав доступ ${how} до ${kyivTime(untilMs)}:\n${describeUser(user)}`,
+      Markup.inlineKeyboard([[Markup.button.callback("⛔ Забрати доступ", `guest_revoke_${user.id}`)]]),
+    );
+  }
+  return result;
+}
+
+const START_COMMAND = /^\/start(@\w+)?(\s|$)/;
+// access_request — для тих, у кого ще нема доступу; guest_* перевіряють адміна самі
+const OPEN_ACTIONS = /^(access_request$|guest_)/;
+
 export function registerHandlers(bot) {
+  // --- ПЕРЕВІРКА ДОСТУПУ: кожне повідомлення і кожна кнопка ---
+  bot.use(async (ctx, next) => {
+    if (!ctx.message && !ctx.callbackQuery) return next();
+    if (
+      START_COMMAND.test(ctx.message?.text ?? "") ||
+      OPEN_ACTIONS.test(ctx.callbackQuery?.data ?? "")
+    ) {
+      return next();
+    }
+    if (await isUserAuthorized(ctx.from.id)) return next();
+    return denyAccess(ctx);
+  });
+
   // --- MIDDLEWARE ТА ТАЙМАУТ ---
   bot.use(async (ctx, next) => {
     if (ctx.session) {
@@ -364,13 +436,21 @@ export function registerHandlers(bot) {
 
   // --- КОМАНДА /START ---
   bot.start(async (ctx) => {
-    const chatId = ctx.chat.id;
-    const isAllowed = await isUserAuthorized(chatId);
+    const inviteUntil = parseInvitePayload(ctx.payload);
+    if (inviteUntil > Date.now()) {
+      if ((await grantAndNotify(ctx, ctx.from, inviteUntil, "за посиланням")) === "granted") {
+        await ctx.reply(`✅ Ви можете друкувати до ${kyivTime(inviteUntil)}.`);
+      }
+    }
 
-    if (!isAllowed) {
-      return ctx.reply(
-        "На жаль, у вас немає доступу до цього бота. Зверніться до адміністратора.",
-      );
+    if (!(await isUserAuthorized(ctx.from.id))) {
+      if (inviteUntil !== null && inviteUntil <= Date.now()) {
+        return ctx.reply(
+          "Термін дії цього посилання минув. Попросіть нове посилання або доступ в адміністратора.",
+          requestAccessKeyboard,
+        );
+      }
+      return denyAccess(ctx);
     }
 
     resetPrintSession(ctx);
@@ -389,6 +469,113 @@ export function registerHandlers(bot) {
       ]),
     );
   }
+
+  // --- ГОСТЬОВИЙ ДОСТУП ---
+  const lastAccessRequest = new Map();
+
+  bot.action("access_request", async (ctx) => {
+    const user = ctx.from;
+    if (await isUserAuthorized(user.id)) {
+      return ctx.answerCbQuery("У вас уже є доступ. Надішліть файл.", { show_alert: true });
+    }
+    // shortcut: in-memory, resets on restart; enough to stop one person spamming admins
+    if (Date.now() - (lastAccessRequest.get(user.id) ?? 0) < 10 * 60_000) {
+      return ctx.answerCbQuery("Запит уже надіслано, зачекайте на відповідь адміністратора.", {
+        show_alert: true,
+      });
+    }
+    lastAccessRequest.set(user.id, Date.now());
+
+    await notifyAdmins(
+      ctx,
+      `🙋 Запит на доступ до друку:\n${describeUser(user)}\n\nНа скільки дати доступ?`,
+      Markup.inlineKeyboard([
+        GUEST_HOURS.map((h) => Markup.button.callback(`${h} год`, `guest_grant_${user.id}_${h}`)),
+        [Markup.button.callback("❌ Відхилити", `guest_deny_${user.id}`)],
+      ]),
+    );
+    await ctx.answerCbQuery();
+    await ctx.reply("Запит надіслано адміністраторам. Я напишу, щойно вам дадуть доступ.");
+  });
+
+  async function requireAdmin(ctx) {
+    if (await isAdmin(ctx.from.id)) return true;
+    await ctx.answerCbQuery("Лише для адміністраторів.", { show_alert: true });
+    return false;
+  }
+
+  bot.action(/^guest_grant_(\d+)_(\d+)$/, async (ctx) => {
+    if (!(await requireAdmin(ctx))) return;
+    const [, userId, hours] = ctx.match;
+    const until = hoursFromNow(Number(hours));
+    const user = await ctx.telegram.getChat(userId).catch(() => ({ id: userId }));
+    const result = await grantTemporaryAccess(userId, describeUser(user), kyivIso(until));
+    const requestText = ctx.callbackQuery.message.text;
+
+    if (result === "permanent") {
+      await ctx.answerCbQuery();
+      return ctx.editMessageText(`${requestText}\n\nℹ️ У цієї людини вже є постійний доступ.`);
+    }
+    await ctx.answerCbQuery("Доступ надано");
+    await ctx.editMessageText(
+      `${requestText}\n\n✅ ${ctx.from.first_name} дав доступ до ${kyivTime(until)}`,
+      Markup.inlineKeyboard([[Markup.button.callback("⛔ Забрати доступ", `guest_revoke_${userId}`)]]),
+    );
+    await ctx.telegram
+      .sendMessage(userId, `✅ Вам надано доступ до друку до ${kyivTime(until)}. Натисніть /start, щоб почати.`)
+      .catch(() => {});
+  });
+
+  bot.action(/^guest_deny_(\d+)$/, async (ctx) => {
+    if (!(await requireAdmin(ctx))) return;
+    const userId = ctx.match[1];
+    await ctx.answerCbQuery();
+    await ctx.editMessageText(
+      `${ctx.callbackQuery.message.text}\n\n❌ ${ctx.from.first_name} відхилив запит`,
+    );
+    await ctx.telegram
+      .sendMessage(userId, "На жаль, адміністратор відхилив запит на доступ.")
+      .catch(() => {});
+  });
+
+  bot.action(/^guest_revoke_(\d+)$/, async (ctx) => {
+    if (!(await requireAdmin(ctx))) return;
+    const userId = ctx.match[1];
+    const revoked = await revokeTemporaryAccess(userId);
+    await ctx.answerCbQuery(revoked ? "Доступ забрано" : "Тимчасового доступу вже немає");
+    await ctx.editMessageText(
+      `${ctx.callbackQuery.message.text}\n\n⛔ ${ctx.from.first_name} забрав доступ`,
+    );
+    if (revoked) {
+      await ctx.telegram
+        .sendMessage(userId, "Ваш тимчасовий доступ до друку завершено.")
+        .catch(() => {});
+    }
+  });
+
+  bot.command("invite", async (ctx) => {
+    if (!(await isAdmin(ctx.from.id))) {
+      return ctx.reply("Створювати посилання-запрошення можуть лише адміністратори.");
+    }
+    await ctx.reply(
+      "🔗 Посилання для гостей: скільки годин воно діятиме?",
+      Markup.inlineKeyboard([
+        GUEST_HOURS.map((h) => Markup.button.callback(`${h} год`, `guest_invite_${h}`)),
+      ]),
+    );
+  });
+
+  bot.action(/^guest_invite_(\d+)$/, async (ctx) => {
+    if (!(await requireAdmin(ctx))) return;
+    const until = hoursFromNow(Number(ctx.match[1]));
+    const link = `https://t.me/${ctx.botInfo.username}?start=${makeInvitePayload(until)}`;
+    await ctx.answerCbQuery();
+    await ctx.editMessageText(
+      `🔗 Посилання для гостей, діє до ${kyivTime(until)}:\n${link}\n\n` +
+        `Кожен, хто відкриє його до ${kyivTime(until)}, зможе друкувати до цього часу. ` +
+        `Про кожного нового гостя я напишу адміністраторам з кнопкою «Забрати доступ».`,
+    );
+  });
 
   // --- ВИБІР ТИПУ ---
   bot.action(["type_service", "type_personal"], async (ctx) => {
@@ -1089,26 +1276,15 @@ export function registerHandlers(bot) {
 
         // --- СПОВІЩЕННЯ АДМІНІСТРАТОРІВ ---
         try {
-          const admins = await getAdminsList();
-          if (admins.length > 0) {
-            const adminMsg =
-              `🔔 Звіт про друк:\n` +
+          await notifyAdmins(
+            ctx,
+            `🔔 Звіт про друк:\n` +
+              `👤 ${describeUser(ctx.from)}\n` +
               `📄 Сторінок: ${ctx.session.currentFile.pages}\n` +
               `👥 Копій: ${settings.copies}\n` +
               `📂 Тип: ${settings.type}\n` +
-              `${settings.color ? "🎨 Кольоровий" : "🔲 Чорно-білий"} друк\n`;
-
-            for (const adminId of admins) {
-              try {
-                await ctx.telegram.sendMessage(adminId, adminMsg);
-              } catch (err) {
-                console.error(
-                  `Failed to notify admin ${adminId}:`,
-                  err.message,
-                );
-              }
-            }
-          }
+              `${settings.color ? "🎨 Кольоровий" : "🔲 Чорно-білий"} друк\n`,
+          );
         } catch (adminErr) {
           console.error("Error in admin notification flow:", adminErr);
         }
