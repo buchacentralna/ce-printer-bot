@@ -18,18 +18,25 @@ export function hoursFromNow(hours) {
   return Math.ceil((Date.now() + hours * 3_600_000) / 60_000) * 60_000;
 }
 
-/** Payload для t.me/<bot>?start=... (дозволені лише A-Z a-z 0-9 _ -, до 64 символів) */
-export function makeInvitePayload(untilMs) {
-  const exp = Math.floor(untilMs / 1000).toString(36);
-  return `g${exp}_${sign(exp)}`;
+/**
+ * Нове посилання: створене зараз (з точністю до хвилини), діє `hours` годин.
+ * Час створення потрібен, щоб посилання, видане до «Забрати доступ», не повертало доступ.
+ * Payload для t.me/<bot>?start=... (дозволені лише A-Z a-z 0-9 _ -, до 64 символів).
+ */
+export function makeInvite(hours, now = Date.now()) {
+  const issuedAt = Math.floor(now / 60_000) * 60_000;
+  const body = `${(issuedAt / 60_000).toString(36)}_${hours}`;
+  return { issuedAt, until: issuedAt + hours * 3_600_000, payload: `g${body}_${sign(body)}` };
 }
 
-/** @returns {number|null} час кінця дії посилання (ms) або null, якщо payload не наш */
+/** @returns {{issuedAt: number, until: number}|null} null, якщо payload не наш або підроблений */
 export function parseInvitePayload(payload) {
-  const m = /^g([0-9a-z]+)_([\w-]{16})$/.exec(payload ?? "");
+  const m = /^g([0-9a-z]+)_(\d{1,2})_([\w-]{16})$/.exec(payload ?? "");
   if (!m) return null;
-  if (!crypto.timingSafeEqual(Buffer.from(sign(m[1])), Buffer.from(m[2]))) return null;
-  return parseInt(m[1], 36) * 1000;
+  const body = `${m[1]}_${m[2]}`;
+  if (!crypto.timingSafeEqual(Buffer.from(sign(body)), Buffer.from(m[3]))) return null;
+  const issuedAt = parseInt(m[1], 36) * 60_000;
+  return { issuedAt, until: issuedAt + Number(m[2]) * 3_600_000 };
 }
 
 /** "2026-12-12T18:00+02:00" — і людині в таблиці зрозуміло, і Date.parse читає */

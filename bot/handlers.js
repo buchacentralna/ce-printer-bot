@@ -27,7 +27,7 @@ import {
   hoursFromNow,
   kyivIso,
   kyivTime,
-  makeInvitePayload,
+  makeInvite,
   parseInvitePayload,
 } from "./guest.js";
 
@@ -371,15 +371,15 @@ function denyAccess(ctx) {
   );
 }
 
-// Видає доступ і показує адмінам кнопку, щоб його забрати
-async function grantAndNotify(ctx, user, untilMs, how) {
+// Видає доступ за посиланням і показує адмінам кнопку, щоб його забрати
+async function grantByInvite(ctx, user, { issuedAt, until: untilMs }) {
   const result = await grantTemporaryAccess(user.id, describeUser(user), kyivIso(untilMs), {
-    viaInvite: true,
+    inviteIssuedAt: issuedAt,
   });
   if (result === "granted") {
     await notifyAdmins(
       ctx,
-      `👤 Гість отримав доступ ${how} до ${kyivTime(untilMs)}:\n${describeUser(user)}`,
+      `👤 Гість отримав доступ за посиланням до ${kyivTime(untilMs)}:\n${describeUser(user)}`,
       Markup.inlineKeyboard([[Markup.button.callback("⛔ Забрати доступ", `guest_revoke_${user.id}`)]]),
     );
   }
@@ -436,15 +436,15 @@ export function registerHandlers(bot) {
 
   // --- КОМАНДА /START ---
   bot.start(async (ctx) => {
-    const inviteUntil = parseInvitePayload(ctx.payload);
-    if (inviteUntil > Date.now()) {
-      if ((await grantAndNotify(ctx, ctx.from, inviteUntil, "за посиланням")) === "granted") {
-        await ctx.reply(`✅ Ви можете друкувати до ${kyivTime(inviteUntil)}.`);
+    const invite = parseInvitePayload(ctx.payload);
+    if (invite && invite.until > Date.now()) {
+      if ((await grantByInvite(ctx, ctx.from, invite)) === "granted") {
+        await ctx.reply(`✅ Ви можете друкувати до ${kyivTime(invite.until)}.`);
       }
     }
 
     if (!(await isUserAuthorized(ctx.from.id))) {
-      if (inviteUntil !== null && inviteUntil <= Date.now()) {
+      if (invite && invite.until <= Date.now()) {
         return ctx.reply(
           "Термін дії цього посилання минув. Попросіть нове посилання або доступ в адміністратора.",
           requestAccessKeyboard,
@@ -541,10 +541,11 @@ export function registerHandlers(bot) {
   bot.action(/^guest_revoke_(\d+)$/, async (ctx) => {
     if (!(await requireAdmin(ctx))) return;
     const userId = ctx.match[1];
-    const revoked = await revokeTemporaryAccess(userId);
+    const revoked = await revokeTemporaryAccess(userId, kyivIso(Date.now()));
     await ctx.answerCbQuery(revoked ? "Доступ забрано" : "Тимчасового доступу вже немає");
     await ctx.editMessageText(
-      `${ctx.callbackQuery.message.text}\n\n⛔ ${ctx.from.first_name} забрав доступ`,
+      `${ctx.callbackQuery.message.text}\n\n` +
+        (revoked ? `⛔ ${ctx.from.first_name} забрав доступ` : "ℹ️ Тимчасового доступу вже не було"),
     );
     if (revoked) {
       await ctx.telegram
@@ -567,8 +568,8 @@ export function registerHandlers(bot) {
 
   bot.action(/^guest_invite_(\d+)$/, async (ctx) => {
     if (!(await requireAdmin(ctx))) return;
-    const until = hoursFromNow(Number(ctx.match[1]));
-    const link = `https://t.me/${ctx.botInfo.username}?start=${makeInvitePayload(until)}`;
+    const { until, payload } = makeInvite(Number(ctx.match[1]));
+    const link = `https://t.me/${ctx.botInfo.username}?start=${payload}`;
     await ctx.answerCbQuery();
     await ctx.editMessageText(
       `🔗 Посилання для гостей, діє до ${kyivTime(until)}:\n${link}\n\n` +
