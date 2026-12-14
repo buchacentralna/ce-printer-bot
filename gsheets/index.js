@@ -53,8 +53,8 @@ const USERS_SHEET = "Користувачі";
 const PERMANENT_ROLES = ["Адмін", "Авторизований"];
 const TEMP_ROLE = "Тимчасовий";
 const NO_ACCESS_ROLE = "Гість";
-// Після «Забрати доступ» в E лишається "забрано адміном до <старий час>"
-const REVOKED_PREFIX = "забрано адміном до ";
+// Після «Забрати доступ» в E лишається "забрано адміном <час>"
+const REVOKED_PREFIX = "забрано адміном ";
 
 const sameId = (row, id) => row[1]?.toString() === id.toString();
 
@@ -150,24 +150,25 @@ async function getUsersSheet() {
  * @param {string|number} telegramId
  * @param {string} name Імʼя для колонки A
  * @param {string} until Час завершення (ISO з offset, напр. 2026-12-12T18:00+02:00)
- * @param {{viaInvite?: boolean}} [options] viaInvite — доступ просять посиланням-запрошенням
+ * @param {{inviteIssuedAt?: number}} [options] inviteIssuedAt — доступ просять посиланням,
+ *   створеним у цей час (ms)
  * @returns {Promise<"granted"|"permanent"|"unchanged"|"revoked">}
  */
-export async function grantTemporaryAccess(telegramId, name, until, { viaInvite = false } = {}) {
+export async function grantTemporaryAccess(telegramId, name, until, { inviteIssuedAt } = {}) {
   const rows = await getUserRows(true);
   const own = rows.filter((row) => sameId(row, telegramId));
   if (own.some((row) => PERMANENT_ROLES.includes(row[2]))) return "permanent";
-  if (viaInvite) {
+  if (inviteIssuedAt !== undefined) {
     // Повторне відкриття посилання не скорочує довший доступ і не будить адмінів
     if (own.some((row) => row[2] === TEMP_ROLE && Date.parse(row[4]) >= Date.parse(until))) {
       return "unchanged";
     }
-    // Забраний доступ не повертається тим самим (чи старішим) посиланням; новіше — працює
-    const revokedUntil = (row) =>
+    // Посилання, створене до «Забрати доступ», доступ не повертає; створене пізніше — працює
+    const revokedAt = (row) =>
       row[2] === NO_ACCESS_ROLE && row[4]?.startsWith(REVOKED_PREFIX)
         ? Date.parse(row[4].slice(REVOKED_PREFIX.length))
         : NaN;
-    if (own.some((row) => Date.parse(until) <= revokedUntil(row))) return "revoked";
+    if (own.some((row) => inviteIssuedAt <= revokedAt(row))) return "revoked";
   }
   const sheetId = await getUsersSheet();
   const index = rows.findIndex((row) => sameId(row, telegramId));
@@ -214,15 +215,16 @@ export async function grantTemporaryAccess(telegramId, name, until, { viaInvite 
 
 /**
  * Забирає тимчасовий доступ (роль знову "Гість"). Постійні ролі не чіпає.
+ * @param {string} revokedAt Час (ISO з offset): посилання, створені до нього, доступ не повернуть
  * @returns {Promise<boolean>} чи був тимчасовий доступ
  */
-export async function revokeTemporaryAccess(telegramId) {
+export async function revokeTemporaryAccess(telegramId, revokedAt) {
   const rows = await getUserRows(true);
   const data = rows.flatMap((row, i) =>
     sameId(row, telegramId) && row[2] === TEMP_ROLE
       ? [
           { range: `${USERS_SHEET}!C${i + 1}`, values: [[NO_ACCESS_ROLE]] },
-          { range: `${USERS_SHEET}!E${i + 1}`, values: [[REVOKED_PREFIX + (row[4] ?? "")]] },
+          { range: `${USERS_SHEET}!E${i + 1}`, values: [[REVOKED_PREFIX + revokedAt]] },
         ]
       : [],
   );

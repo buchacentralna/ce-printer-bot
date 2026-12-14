@@ -1,34 +1,38 @@
 import assert from "node:assert/strict";
 
 process.env.TELEGRAM_BOT_TOKEN = "test-token";
-const { makeInvitePayload, parseInvitePayload, kyivIso, kyivTime, describeUser } = await import("./guest.js");
+const { makeInvite, parseInvitePayload, hoursFromNow, kyivIso, kyivTime, describeUser } =
+  await import("./guest.js");
 
-const until = Date.parse("2026-12-12T16:00:00Z");
-const payload = makeInvitePayload(until);
-assert.match(payload, /^[\w-]{1,64}$/, "Telegram deep-link payload alphabet/length");
-assert.equal(parseInvitePayload(payload), until);
+const now = Date.parse("2026-12-12T10:00:42Z");
+const invite = makeInvite(6, now);
+assert.match(invite.payload, /^[\w-]{1,64}$/, "Telegram deep-link payload alphabet/length");
+assert.equal(invite.issuedAt, Date.parse("2026-12-12T10:00:00Z"), "час створення — до хвилини");
+assert.equal(invite.until, Date.parse("2026-12-12T16:00:00Z"));
+assert.deepEqual(parseInvitePayload(invite.payload), { issuedAt: invite.issuedAt, until: invite.until });
+assert.equal(Date.parse(kyivIso(invite.until)), invite.until, "у таблицю пишеться той самий час");
 
-// Підробка часу або підпису не проходить
-const forgedExp = payload.replace(/^g[0-9a-z]+/, "g" + Math.floor((until + 86_400_000) / 1000).toString(36));
-assert.equal(parseInvitePayload(forgedExp), null);
-assert.equal(parseInvitePayload(payload.slice(0, -1) + (payload.endsWith("A") ? "B" : "A")), null);
+// Підробка часу, годин або підпису не проходить
+const [, iat, hours, sig] = /^g([0-9a-z]+)_(\d+)_(.{16})$/.exec(invite.payload);
+assert.equal(parseInvitePayload(`g${iat}_24_${sig}`), null, "довше, ніж видав адмін");
+assert.equal(parseInvitePayload(`g${(parseInt(iat, 36) + 1440).toString(36)}_${hours}_${sig}`), null);
+assert.equal(parseInvitePayload(invite.payload.slice(0, -1) + (invite.payload.endsWith("A") ? "B" : "A")), null);
 assert.equal(parseInvitePayload(undefined), null);
 assert.equal(parseInvitePayload(""), null);
+assert.equal(parseInvitePayload("g123_abc"), null, "формат без годин не приймається");
 process.env.TELEGRAM_BOT_TOKEN = "other-token";
-assert.equal(parseInvitePayload(payload), null, "інший токен бота — посилання недійсне");
+assert.equal(parseInvitePayload(invite.payload), null, "інший токен бота — посилання недійсне");
 
+const until = Date.parse("2026-12-12T16:00:00Z");
 assert.equal(kyivIso(until), "2026-12-12T18:00+02:00");
 assert.equal(kyivIso(Date.parse("2026-07-01T12:30:00Z")), "2026-07-01T15:30+03:00");
-assert.equal(Date.parse(kyivIso(until)), until);
 assert.equal(kyivTime(until), "12.12, 18:00");
 assert.equal(describeUser({ id: 1, first_name: "Іван", username: "ivan" }), "Іван (@ivan), ID 1");
 assert.equal(describeUser({ id: 2 }), "Без імені, ID 2");
 
-console.log("guest.js: all checks passed");
-
-const { hoursFromNow } = await import("./guest.js");
 const h = hoursFromNow(6);
 assert.equal(h % 60_000, 0, "округлено до хвилини");
 assert.ok(h >= Date.now() + 6 * 3_600_000 && h < Date.now() + 6 * 3_600_000 + 60_000);
-assert.equal(Date.parse(kyivIso(h)), h, "час у таблиці без втрати секунд");
-console.log("hoursFromNow: ok");
+assert.equal(Date.parse(kyivIso(h)), h);
+
+console.log("guest.js: all checks passed");
