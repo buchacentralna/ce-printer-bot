@@ -438,8 +438,14 @@ export function registerHandlers(bot) {
   bot.start(async (ctx) => {
     const invite = parseInvitePayload(ctx.payload);
     if (invite && invite.until > Date.now()) {
-      if ((await grantByInvite(ctx, ctx.from, invite)) === "granted") {
+      const result = await grantByInvite(ctx, ctx.from, invite);
+      if (result === "granted") {
         await ctx.reply(`✅ Ви можете друкувати до ${kyivTime(invite.until)}.`);
+      } else if (result === "revoked") {
+        return ctx.reply(
+          "Адміністратор забрав у вас доступ, тож це посилання більше не діє. Можна попросити доступ знову.",
+          requestAccessKeyboard,
+        );
       }
     }
 
@@ -541,12 +547,15 @@ export function registerHandlers(bot) {
   bot.action(/^guest_revoke_(\d+)$/, async (ctx) => {
     if (!(await requireAdmin(ctx))) return;
     const userId = ctx.match[1];
-    const revoked = await revokeTemporaryAccess(userId, kyivIso(Date.now()));
+    const result = await revokeTemporaryAccess(userId, kyivIso(Date.now()));
+    const revoked = result === "revoked";
+    const note = {
+      revoked: `⛔ ${ctx.from.first_name} забрав доступ`,
+      expired: "ℹ️ Доступ уже закінчився сам; старі посилання для цієї людини вимкнено",
+      none: "ℹ️ Тимчасового доступу вже не було",
+    }[result];
     await ctx.answerCbQuery(revoked ? "Доступ забрано" : "Тимчасового доступу вже немає");
-    await ctx.editMessageText(
-      `${ctx.callbackQuery.message.text}\n\n` +
-        (revoked ? `⛔ ${ctx.from.first_name} забрав доступ` : "ℹ️ Тимчасового доступу вже не було"),
-    );
+    await ctx.editMessageText(`${ctx.callbackQuery.message.text}\n\n${note}`);
     if (revoked) {
       await ctx.telegram
         .sendMessage(userId, "Ваш тимчасовий доступ до друку завершено.")
