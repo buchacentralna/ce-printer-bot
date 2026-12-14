@@ -18,6 +18,7 @@ npm start            # or: node index.js
 node test_env.js           # Test Telegram + Google Sheets connectivity
 node gsheets/test.js       # Test gsheets module with missing credentials
 node pdf/test_processor.js # Test PDF processing (image→PDF, N-up, page limit)
+node bot/test_guest.js     # Test invite-link signing and Kyiv time helpers
 
 # Docker build (requires ghostscript, libreoffice, fonts in image)
 docker build -t print-bot .
@@ -33,8 +34,8 @@ There is no test framework, linter, or build step. The project uses ES modules (
 
 - **`bot/bot.js`** — Creates Telegraf instance, attaches `telegraf-session-local` (persisted to `sessions.json`), registers handlers, handles graceful shutdown.
 - **`bot/handlers.js`** — All bot interaction logic. Contains a multi-step print wizard (color → copies-per-page → pages-per-sheet → total copies → summary → print). Manages session state (`ctx.session`) for file handling, multi-image mode, and conflict resolution when users send new files mid-wizard.
-- **`bot/auth.js`** — Simple hardcoded allow-list from `ADMIN_ID` env var (currently unused — actual auth goes through Google Sheets).
-- **`gsheets/index.js`** — Google Sheets API integration. Handles user authorization (checks "Користувачі" sheet), print logging ("Логи" sheet), admin list ("Адміни" sheet), user stats, and quarterly reports. Auth via `service-account.json` file or `GOOGLE_SERVICE_ACCOUNT_JSON` env var.
+- **`bot/guest.js`** — Guest-access helpers: HMAC-signed invite deep-link payload (`/start g<exp>_<sig>`, no storage), Kyiv-time formatting. Access is gated for every message and callback by the first middleware in `registerHandlers`; temporary access is role `Тимчасовий` + column E «Доступ до» in «Користувачі».
+- **`gsheets/index.js`** — Google Sheets API integration. Handles user authorization (checks "Користувачі" sheet), print logging ("Логи" sheet), admin list (role "Адмін" in "Користувачі"), temporary guest access (grant/revoke), user stats, and quarterly reports. Auth via `service-account.json` file or `GOOGLE_SERVICE_ACCOUNT_JSON` env var.
 - **`pdf/processor.js`** — Core PDF processing: image→PDF conversion (via sharp + pdf-lib), office doc→PDF (via libreoffice-convert), grayscale conversion (via Ghostscript), N-up layout (2-up/4-up), page duplication. Enforces 100-page limit.
 - **`pdf/pdfUtils.js`** — Helper utilities: `convertToPDF`, `getPdfPageCount`, `generatePreview` (Ghostscript renders first page as JPEG, sharp compresses it).
 - **`pdf/validate.js`** — Validates incoming files: converts to PDF, generates preview, counts pages.

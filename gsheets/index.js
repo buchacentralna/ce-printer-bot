@@ -49,26 +49,50 @@ async function getLogSheetId() {
   return logSheetId;
 }
 
+const USERS_SHEET = "Користувачі";
+const PERMANENT_ROLES = ["Адмін", "Авторизований"];
+const TEMP_ROLE = "Тимчасовий";
+const NO_ACCESS_ROLE = "Гість";
+// Після «Забрати доступ» в E лишається "забрано адміном до <старий час>"
+const REVOKED_PREFIX = "забрано адміном до ";
+
+const sameId = (row, id) => row[1]?.toString() === id.toString();
+
+// shortcut: 30 s cache of the users sheet, so a role edited by hand takes up to 30 s to apply
+// Кешуємо проміс, а не результат: альбом із 20 фото дає один запит до Sheets, а не 20
+let usersCache = { promise: null, at: 0 };
+
+function getUserRows(fresh = false) {
+  if (fresh || !usersCache.promise || Date.now() - usersCache.at > 30_000) {
+    const promise = sheets.spreadsheets.values
+      .get({
+        spreadsheetId: GOOGLE_SPREADSHEET_ID,
+        range: `${USERS_SHEET}!A:E`, // Імʼя, Tg ID, Роль, Page counter, Доступ до
+      })
+      .then((response) => response.data.values ?? []);
+    usersCache = { promise, at: Date.now() };
+    promise.catch(() => { if (usersCache.promise === promise) usersCache.promise = null; });
+  }
+  return usersCache.promise;
+}
+
+function hasAccess([, , role, , until]) {
+  return (
+    PERMANENT_ROLES.includes(role) ||
+    (role === TEMP_ROLE && Date.parse(until) > Date.now())
+  );
+}
+
 /**
- * Перевіряє, чи авторизований користувач (чи є його telegramId в аркуші "Користувачі").
+ * Перевіряє, чи має користувач доступ: роль "Адмін"/"Авторизований",
+ * або "Тимчасовий", поки не минув час у колонці "Доступ до".
  * @param {string|number} telegramId ID користувача
  * @returns {Promise<boolean>}
  */
 export async function isUserAuthorized(telegramId) {
   try {
-    const response = await sheets.spreadsheets.values.get({
-      spreadsheetId: GOOGLE_SPREADSHEET_ID,
-      range: "Користувачі!B:C", // Припускаємо, що ID у першій колонці
-    });
-
-    const rows = response.data.values;
-    if (!rows || rows.length === 0) return false;
-
-    return rows.some(
-      ([id, role]) =>
-        id?.toString() === telegramId.toString() &&
-        (role?.toString() === "Адмін" || role?.toString() === "Авторизований"),
-    );
+    const rows = await getUserRows();
+    return rows.some((row) => sameId(row, telegramId) && hasAccess(row));
   } catch (error) {
     console.error("Error checking authorization:", error);
     Sentry.captureException(error);
@@ -82,22 +106,133 @@ export async function isUserAuthorized(telegramId) {
  */
 export async function getAdminsList() {
   try {
-    const response = await sheets.spreadsheets.values.get({
-      spreadsheetId: GOOGLE_SPREADSHEET_ID,
-      range: "Користувачі!B2:C",
-    });
-
-    const admins = response.data.values
-      // Повертаємо тільки непорожні значення з роллю Адмін
-      .filter(([id, role]) => role?.toString() === "Адмін" && id)
-      .map(([id]) => id);
-
-    return admins ?? [];
+    const rows = await getUserRows();
+    return rows
+      .filter(([, id, role]) => role?.toString() === "Адмін" && id)
+      .map(([, id]) => id.toString());
   } catch (error) {
     console.error("Error getting admin list:", error);
     Sentry.captureException(error);
     return [];
   }
+}
+
+// Колонка E "Доступ до" з'являється при першій видачі тимчасового доступу
+async function getUsersSheet() {
+  const res = await sheets.spreadsheets.get({
+    spreadsheetId: GOOGLE_SPREADSHEET_ID,
+    fields: "sheets.properties",
+  });
+  const { sheetId, gridProperties } = res.data.sheets.find(
+    (s) => s.properties.title === USERS_SHEET,
+  ).properties;
+  if (gridProperties.columnCount < 5) {
+    await sheets.spreadsheets.batchUpdate({
+      spreadsheetId: GOOGLE_SPREADSHEET_ID,
+      requestBody: {
+        requests: [{ appendDimension: { sheetId, dimension: "COLUMNS", length: 5 - gridProperties.columnCount } }],
+      },
+    });
+    await sheets.spreadsheets.values.update({
+      spreadsheetId: GOOGLE_SPREADSHEET_ID,
+      range: `${USERS_SHEET}!E1`,
+      valueInputOption: "RAW",
+      requestBody: { values: [["Доступ до"]] },
+    });
+  }
+  return sheetId;
+}
+
+/**
+ * Дає тимчасовий доступ: існуючому рядку ставить роль "Тимчасовий" і час,
+ * новому користувачу додає рядок. Постійну роль не чіпає.
+ * Помилки не ковтає — адмін має побачити, що доступ не видано.
+ * @param {string|number} telegramId
+ * @param {string} name Імʼя для колонки A
+ * @param {string} until Час завершення (ISO з offset, напр. 2026-12-12T18:00+02:00)
+ * @param {{viaInvite?: boolean}} [options] viaInvite — доступ просять посиланням-запрошенням
+ * @returns {Promise<"granted"|"permanent"|"unchanged"|"revoked">}
+ */
+export async function grantTemporaryAccess(telegramId, name, until, { viaInvite = false } = {}) {
+  const rows = await getUserRows(true);
+  const own = rows.filter((row) => sameId(row, telegramId));
+  if (own.some((row) => PERMANENT_ROLES.includes(row[2]))) return "permanent";
+  if (viaInvite) {
+    // Повторне відкриття посилання не скорочує довший доступ і не будить адмінів
+    if (own.some((row) => row[2] === TEMP_ROLE && Date.parse(row[4]) >= Date.parse(until))) {
+      return "unchanged";
+    }
+    // Забраний доступ не повертається тим самим (чи старішим) посиланням; новіше — працює
+    const revokedUntil = (row) =>
+      row[2] === NO_ACCESS_ROLE && row[4]?.startsWith(REVOKED_PREFIX)
+        ? Date.parse(row[4].slice(REVOKED_PREFIX.length))
+        : NaN;
+    if (own.some((row) => Date.parse(until) <= revokedUntil(row))) return "revoked";
+  }
+  const sheetId = await getUsersSheet();
+  const index = rows.findIndex((row) => sameId(row, telegramId));
+
+  if (index >= 0) {
+    const rowNumber = index + 1;
+    await sheets.spreadsheets.values.batchUpdate({
+      spreadsheetId: GOOGLE_SPREADSHEET_ID,
+      requestBody: {
+        valueInputOption: "RAW",
+        data: [
+          { range: `${USERS_SHEET}!C${rowNumber}`, values: [[TEMP_ROLE]] },
+          { range: `${USERS_SHEET}!E${rowNumber}`, values: [[until]] },
+        ],
+      },
+    });
+  } else {
+    // RAW: імʼя приходить від користувача Telegram, не даємо йому стати формулою
+    const res = await sheets.spreadsheets.values.append({
+      spreadsheetId: GOOGLE_SPREADSHEET_ID,
+      range: `${USERS_SHEET}!A:E`,
+      valueInputOption: "RAW",
+      insertDataOption: "INSERT_ROWS",
+      requestBody: { values: [[name, Number(telegramId), TEMP_ROLE, "", until]] },
+    });
+    const rowNumber = Number(res.data.updates.updatedRange.match(/(\d+):/)[1]);
+    // Формула "Page counter" копіюється з D2, щоб посилання на B підлаштувались під новий рядок
+    await sheets.spreadsheets.batchUpdate({
+      spreadsheetId: GOOGLE_SPREADSHEET_ID,
+      requestBody: {
+        requests: [{
+          copyPaste: {
+            source: { sheetId, startRowIndex: 1, endRowIndex: 2, startColumnIndex: 3, endColumnIndex: 4 },
+            destination: { sheetId, startRowIndex: rowNumber - 1, endRowIndex: rowNumber, startColumnIndex: 3, endColumnIndex: 4 },
+            pasteType: "PASTE_FORMULA",
+          },
+        }],
+      },
+    });
+  }
+  usersCache.promise = null;
+  return "granted";
+}
+
+/**
+ * Забирає тимчасовий доступ (роль знову "Гість"). Постійні ролі не чіпає.
+ * @returns {Promise<boolean>} чи був тимчасовий доступ
+ */
+export async function revokeTemporaryAccess(telegramId) {
+  const rows = await getUserRows(true);
+  const data = rows.flatMap((row, i) =>
+    sameId(row, telegramId) && row[2] === TEMP_ROLE
+      ? [
+          { range: `${USERS_SHEET}!C${i + 1}`, values: [[NO_ACCESS_ROLE]] },
+          { range: `${USERS_SHEET}!E${i + 1}`, values: [[REVOKED_PREFIX + (row[4] ?? "")]] },
+        ]
+      : [],
+  );
+  if (data.length === 0) return false;
+  await sheets.spreadsheets.values.batchUpdate({
+    spreadsheetId: GOOGLE_SPREADSHEET_ID,
+    requestBody: { valueInputOption: "RAW", data },
+  });
+  usersCache.promise = null;
+  return true;
 }
 
 /**
