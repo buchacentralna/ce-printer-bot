@@ -31,7 +31,7 @@ google.sheets = () => ({
   },
 });
 
-const { checkGrant, grantTemporaryAccess, isUserAuthorized, revokeTemporaryAccess } = await import("./index.js");
+const { checkGrant, grantPermanentAccess, grantTemporaryAccess, isUserAuthorized, revokeTemporaryAccess } = await import("./index.js");
 
 // Рядок: [Імʼя, Tg ID, Роль, Page counter, Доступ до, Забрано]
 const t = (iso) => Date.parse(iso);
@@ -88,5 +88,14 @@ assert.equal(await isUserAuthorized(7), true);
 // Без ліміту заходять усі
 const open = { id: "ccc_6", issuedAt: Date.now(), limit: 0 };
 for (const id of [11, 12, 13]) assert.equal(await enter(id, open), "granted");
+
+// --- Назавжди: тимчасовий гість і зовсім нова людина ---
+assert.equal(await grantPermanentAccess(5, "G5"), "granted");
+assert.deepEqual(sheet[1].slice(2, 5), ["Авторизований", 7, ""]);
+assert.equal(sheet[1][6], "aaa_6_2 bbb_12", "місця за посиланнями лишаються зайняті");
+assert.equal(await grantPermanentAccess(5, "G5"), "permanent");
+assert.equal(await revokeTemporaryAccess(5, inHours(0)), "none", "стара кнопка «Забрати» постійний доступ не чіпає");
+assert.equal(await grantPermanentAccess(20, "G20"), "granted");
+assert.equal(await isUserAuthorized(20), true);
 
 console.log("access: all checks passed");
