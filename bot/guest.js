@@ -2,8 +2,9 @@ import crypto from "node:crypto";
 
 const TZ = "Europe/Kyiv";
 export const GUEST_HOURS = [3, 6, 12, 24];
+export const GUEST_LIMITS = [1, 3, 10, 0]; // скільки людей зайде за посиланням, 0 — без ліміту
 
-// Посилання не зберігається ніде: час кінця підписаний токеном бота,
+// Посилання не зберігається ніде: час, години й ліміт людей підписані токеном бота,
 // тому підробити або продовжити його без токена не можна.
 function sign(exp) {
   return crypto
@@ -19,24 +20,24 @@ export function hoursFromNow(hours) {
 }
 
 /**
- * Нове посилання: створене зараз (з точністю до секунди), діє `hours` годин.
+ * Нове посилання: створене зараз (з точністю до секунди), діє `hours` годин для `limit` людей (0 — без ліміту).
  * Час створення потрібен, щоб посилання, видане до «Забрати доступ», не повертало доступ.
  * Payload для t.me/<bot>?start=... (дозволені лише A-Z a-z 0-9 _ -, до 64 символів).
  */
-export function makeInvite(hours, now = Date.now()) {
+export function makeInvite(hours, limit = 0, now = Date.now()) {
   const issuedAt = Math.floor(now / 1000) * 1000;
-  const body = `${(issuedAt / 1000).toString(36)}_${hours}`;
+  const body = `${(issuedAt / 1000).toString(36)}_${hours}${limit ? `_${limit}` : ""}`;
   return { issuedAt, until: issuedAt + hours * 3_600_000, payload: `g${body}_${sign(body)}` };
 }
 
-/** @returns {{issuedAt: number, until: number}|null} null, якщо payload не наш або підроблений */
+/** @returns {{id: string, issuedAt: number, until: number, limit: number}|null} null, якщо payload не наш або підроблений */
 export function parseInvitePayload(payload) {
-  const m = /^g([0-9a-z]+)_(\d{1,2})_([\w-]{16})$/.exec(payload ?? "");
+  const m = /^g(([0-9a-z]+)_(\d{1,2})(?:_(\d{1,2}))?)_([\w-]{16})$/.exec(payload ?? "");
   if (!m) return null;
-  const body = `${m[1]}_${m[2]}`;
-  if (!crypto.timingSafeEqual(Buffer.from(sign(body)), Buffer.from(m[3]))) return null;
-  const issuedAt = parseInt(m[1], 36) * 1000;
-  return { issuedAt, until: issuedAt + Number(m[2]) * 3_600_000 };
+  const [, id, issued, hours, limit = 0, signature] = m;
+  if (!crypto.timingSafeEqual(Buffer.from(sign(id)), Buffer.from(signature))) return null;
+  const issuedAt = parseInt(issued, 36) * 1000;
+  return { id, issuedAt, until: issuedAt + Number(hours) * 3_600_000, limit: Number(limit) };
 }
 
 /** "2026-12-12T18:00:00+02:00" — і людині в таблиці зрозуміло, і Date.parse читає */

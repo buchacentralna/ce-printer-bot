@@ -65,7 +65,7 @@ function getUserRows(fresh = false) {
     const promise = sheets.spreadsheets.values
       .get({
         spreadsheetId: GOOGLE_SPREADSHEET_ID,
-        range: `${USERS_SHEET}!A:F`, // Імʼя, Tg ID, Роль, Page counter, Доступ до, Забрано
+        range: `${USERS_SHEET}!A:G`, // Імʼя, Tg ID, Роль, Page counter, Доступ до, Забрано, Посилання
       })
       .then((response) => response.data.values ?? []);
     usersCache = { promise, at: Date.now() };
@@ -115,7 +115,7 @@ export async function getAdminsList() {
   }
 }
 
-// Колонки E "Доступ до" і F "Забрано" з'являються при першій видачі тимчасового доступу
+// Колонки E "Доступ до", F "Забрано" і G "Посилання" з'являються при першій видачі тимчасового доступу
 async function getUsersSheet() {
   const res = await sheets.spreadsheets.get({
     spreadsheetId: GOOGLE_SPREADSHEET_ID,
@@ -124,18 +124,18 @@ async function getUsersSheet() {
   const { sheetId, gridProperties } = res.data.sheets.find(
     (s) => s.properties.title === USERS_SHEET,
   ).properties;
-  if (gridProperties.columnCount < 6) {
+  if (gridProperties.columnCount < 7) {
     await sheets.spreadsheets.batchUpdate({
       spreadsheetId: GOOGLE_SPREADSHEET_ID,
       requestBody: {
-        requests: [{ appendDimension: { sheetId, dimension: "COLUMNS", length: 6 - gridProperties.columnCount } }],
+        requests: [{ appendDimension: { sheetId, dimension: "COLUMNS", length: 7 - gridProperties.columnCount } }],
       },
     });
     await sheets.spreadsheets.values.update({
       spreadsheetId: GOOGLE_SPREADSHEET_ID,
-      range: `${USERS_SHEET}!E1:F1`,
+      range: `${USERS_SHEET}!E1:G1`,
       valueInputOption: "RAW",
-      requestBody: { values: [["Доступ до", "Забрано"]] },
+      requestBody: { values: [["Доступ до", "Забрано", "Посилання"]] },
     });
   }
   return sheetId;
@@ -160,30 +160,54 @@ export function checkGrant(own, until, inviteIssuedAt) {
   return null;
 }
 
+const inviteIds = (row) => row[6]?.split(" ") ?? [];
+
 /**
- * Дає тимчасовий доступ: існуючому рядку ставить роль "Тимчасовий" і час,
+ * Чи всі місця за посиланням зайняті іншими людьми. Місце тримається і після «Забрати доступ».
+ * @param {string[][]} rows Усі рядки аркуша
+ * @param {{id: string, limit: number}} invite limit 0 — без ліміту
+ */
+export function isInviteFull(rows, telegramId, { id, limit }) {
+  const guests = new Set(rows.filter((row) => inviteIds(row).includes(id)).map((row) => row[1].toString()));
+  return limit > 0 && !guests.has(telegramId.toString()) && guests.size >= limit;
+}
+
+// shortcut: черга в межах одного процесу; якщо машин на Fly стане кілька, ліміт може перевищитись на одночасних входах
+let grantQueue = Promise.resolve();
+
+/**
+ * Дає тимчасовий доступ (по одному, щоб двоє не зайняли останнє місце одночасно): існуючому рядку ставить роль "Тимчасовий" і час,
  * новому користувачу додає рядок. Постійну роль не чіпає.
  * Помилки не ковтає — адмін має побачити, що доступ не видано.
  * @param {string|number} telegramId
  * @param {string} name Імʼя для колонки A
  * @param {string} until Час завершення (ISO з offset, напр. 2026-12-12T18:00+02:00)
- * @param {{inviteIssuedAt?: number}} [options] inviteIssuedAt — доступ просять посиланням,
- *   створеним у цей час (ms)
- * @returns {Promise<"granted"|"permanent"|"unchanged"|"revoked">}
+ * @param {{id: string, issuedAt: number, limit: number}} [invite] Посилання, за яким прийшла людина;
+ *   без нього доступ видає адмін
+ * @returns {Promise<"granted"|"permanent"|"unchanged"|"revoked"|"full">}
  */
-export async function grantTemporaryAccess(telegramId, name, until, { inviteIssuedAt } = {}) {
+export function grantTemporaryAccess(telegramId, name, until, invite) {
+  const result = grantQueue.then(() => grant(telegramId, name, until, invite));
+  grantQueue = result.catch(() => {});
+  return result;
+}
+
+async function grant(telegramId, name, until, invite) {
   const rows = await getUserRows(true);
   const refused = checkGrant(
     rows.filter((row) => sameId(row, telegramId)),
     until,
-    inviteIssuedAt,
+    invite?.issuedAt,
   );
   if (refused) return refused;
+  if (invite && isInviteFull(rows, telegramId, invite)) return "full";
   const sheetId = await getUsersSheet();
   const index = rows.findIndex((row) => sameId(row, telegramId));
 
   if (index >= 0) {
     const rowNumber = index + 1;
+    // Попередні посилання лишаються, інакше їхні місця звільнились би
+    const invites = new Set([...inviteIds(rows[index]), invite?.id].filter(Boolean));
     await sheets.spreadsheets.values.batchUpdate({
       spreadsheetId: GOOGLE_SPREADSHEET_ID,
       requestBody: {
@@ -191,6 +215,7 @@ export async function grantTemporaryAccess(telegramId, name, until, { inviteIssu
         data: [
           { range: `${USERS_SHEET}!C${rowNumber}`, values: [[TEMP_ROLE]] },
           { range: `${USERS_SHEET}!E${rowNumber}`, values: [[until]] },
+          { range: `${USERS_SHEET}!G${rowNumber}`, values: [[[...invites].join(" ")]] },
         ],
       },
     });
@@ -198,10 +223,10 @@ export async function grantTemporaryAccess(telegramId, name, until, { inviteIssu
     // RAW: імʼя приходить від користувача Telegram, не даємо йому стати формулою
     const res = await sheets.spreadsheets.values.append({
       spreadsheetId: GOOGLE_SPREADSHEET_ID,
-      range: `${USERS_SHEET}!A:E`,
+      range: `${USERS_SHEET}!A:G`,
       valueInputOption: "RAW",
       insertDataOption: "INSERT_ROWS",
-      requestBody: { values: [[name, Number(telegramId), TEMP_ROLE, "", until]] },
+      requestBody: { values: [[name, Number(telegramId), TEMP_ROLE, "", until, "", invite?.id ?? ""]] },
     });
     const rowNumber = Number(res.data.updates.updatedRange.match(/(\d+):/)[1]);
     // Формула "Page counter" копіюється з D2, щоб посилання на B підлаштувались під новий рядок

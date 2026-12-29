@@ -5,11 +5,18 @@ const { makeInvite, parseInvitePayload, hoursFromNow, kyivIso, kyivTime, describ
   await import("./guest.js");
 
 const now = Date.parse("2026-12-12T10:00:42Z");
-const invite = makeInvite(6, now);
+const invite = makeInvite(6, 0, now);
 assert.match(invite.payload, /^[\w-]{1,64}$/, "Telegram deep-link payload alphabet/length");
 assert.equal(invite.issuedAt, Date.parse("2026-12-12T10:00:42Z"), "час створення — до секунди");
 assert.equal(invite.until, Date.parse("2026-12-12T16:00:42Z"));
-assert.deepEqual(parseInvitePayload(invite.payload), { issuedAt: invite.issuedAt, until: invite.until });
+const { id, ...parsed } = parseInvitePayload(invite.payload);
+assert.deepEqual(parsed, { issuedAt: invite.issuedAt, until: invite.until, limit: 0 });
+const limited = makeInvite(24, 10, now).payload;
+assert.match(limited, /^[\w-]{1,64}$/);
+assert.equal(parseInvitePayload(limited).limit, 10);
+assert.notEqual(parseInvitePayload(limited).id, id);
+assert.equal(parseInvitePayload(limited.replace("_10_", "_99_")), null, "більше людей, ніж дозволив адмін");
+assert.equal(parseInvitePayload(limited.replace("_10_", "_")), null, "ліміт не можна прибрати");
 assert.equal(Date.parse(kyivIso(invite.until)), invite.until, "у таблицю пишеться той самий час");
 
 // Підробка часу, годин або підпису не проходить
