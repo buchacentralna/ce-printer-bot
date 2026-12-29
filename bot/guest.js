@@ -30,6 +30,12 @@ export function makeInvite(hours, limit = 0, now = Date.now()) {
   return { issuedAt, until: issuedAt + hours * 3_600_000, payload: `g${body}_${sign(body)}` };
 }
 
+/** "6 25" з команди /invite → {hours: 6, limit: 25}; обидва числа 1–99, інакше null */
+export function parseInviteArgs(text) {
+  const m = /^([1-9]\d?)\s+([1-9]\d?)$/.exec(text.trim());
+  return m && { hours: Number(m[1]), limit: Number(m[2]) };
+}
+
 /** @returns {{id: string, issuedAt: number, until: number, limit: number}|null} null, якщо payload не наш або підроблений */
 export function parseInvitePayload(payload) {
   const m = /^g(([0-9a-z]+)_(\d{1,2})(?:_(\d{1,2}))?)_([\w-]{16})$/.exec(payload ?? "");

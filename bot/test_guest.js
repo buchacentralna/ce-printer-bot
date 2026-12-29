@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 
 process.env.TELEGRAM_BOT_TOKEN = "test-token";
-const { makeInvite, parseInvitePayload, hoursFromNow, kyivIso, kyivTime, describeUser } =
+const { makeInvite, parseInvitePayload, hoursFromNow, kyivIso, kyivTime, describeUser, parseInviteArgs } =
   await import("./guest.js");
 
 const now = Date.parse("2026-12-12T10:00:42Z");
@@ -29,6 +29,11 @@ assert.equal(parseInvitePayload(""), null);
 assert.equal(parseInvitePayload("g123_abc"), null, "формат без годин не приймається");
 process.env.TELEGRAM_BOT_TOKEN = "other-token";
 assert.equal(parseInvitePayload(invite.payload), null, "інший токен бота — посилання недійсне");
+
+assert.deepEqual(parseInviteArgs(" 6  25 "), { hours: 6, limit: 25 });
+for (const bad of ["6", "0 5", "6 0", "100 5", "6 100", "6 25 1", "a b", "-6 5"]) {
+  assert.equal(parseInviteArgs(bad), null, bad);
+}
 
 const until = Date.parse("2026-12-12T16:00:00Z");
 assert.equal(kyivIso(until), "2026-12-12T18:00:00+02:00");
