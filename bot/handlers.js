@@ -23,6 +23,7 @@ import { fileExistsAsync } from "../utils/fs.js";
 
 import {
   GUEST_HOURS,
+  GUEST_LIMITS,
   describeUser,
   hoursFromNow,
   kyivIso,
@@ -372,10 +373,9 @@ function denyAccess(ctx) {
 }
 
 // Видає доступ за посиланням і показує адмінам кнопку, щоб його забрати
-async function grantByInvite(ctx, user, { issuedAt, until: untilMs }) {
-  const result = await grantTemporaryAccess(user.id, describeUser(user), kyivIso(untilMs), {
-    inviteIssuedAt: issuedAt,
-  });
+async function grantByInvite(ctx, user, invite) {
+  const untilMs = invite.until;
+  const result = await grantTemporaryAccess(user.id, describeUser(user), kyivIso(untilMs), invite);
   if (result === "granted") {
     await notifyAdmins(
       ctx,
@@ -444,6 +444,11 @@ export function registerHandlers(bot) {
       } else if (result === "revoked") {
         return ctx.reply(
           "Адміністратор забрав у вас доступ, тож це посилання більше не діє. Можна попросити доступ знову.",
+          requestAccessKeyboard,
+        );
+      } else if (result === "full") {
+        return ctx.reply(
+          "За цим посиланням уже зайшло стільки людей, скільки дозволив адміністратор. Можна попросити доступ окремо.",
           requestAccessKeyboard,
         );
       }
@@ -577,12 +582,26 @@ export function registerHandlers(bot) {
 
   bot.action(/^guest_invite_(\d+)$/, async (ctx) => {
     if (!(await requireAdmin(ctx))) return;
-    const { until, payload } = makeInvite(Number(ctx.match[1]));
+    const hours = ctx.match[1];
+    await ctx.answerCbQuery();
+    await ctx.editMessageText(
+      `🔗 Посилання на ${hours} год: скільки людей зможе ним скористатись?`,
+      Markup.inlineKeyboard([
+        GUEST_LIMITS.map((n) => Markup.button.callback(n ? `${n}` : "Без ліміту", `guest_invite_${hours}_${n}`)),
+      ]),
+    );
+  });
+
+  bot.action(/^guest_invite_(\d+)_(\d+)$/, async (ctx) => {
+    if (!(await requireAdmin(ctx))) return;
+    const limit = Number(ctx.match[2]);
+    const { until, payload } = makeInvite(Number(ctx.match[1]), limit);
     const link = `https://t.me/${ctx.botInfo.username}?start=${payload}`;
     await ctx.answerCbQuery();
     await ctx.editMessageText(
       `🔗 Посилання для гостей, діє до ${kyivTime(until)}:\n${link}\n\n` +
-        `Кожен, хто відкриє його до ${kyivTime(until)}, зможе друкувати до цього часу. ` +
+        `Скільки людей може скористатись: ${limit || "без ліміту"}. ` +
+        `Хто відкриє його до ${kyivTime(until)}, зможе друкувати до цього часу. ` +
         `Про кожного нового гостя я напишу адміністраторам з кнопкою «Забрати доступ».`,
     );
   });
