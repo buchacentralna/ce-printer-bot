@@ -29,6 +29,7 @@ import {
   kyivIso,
   kyivTime,
   makeInvite,
+  parseInviteArgs,
   parseInvitePayload,
 } from "./guest.js";
 
@@ -461,6 +462,8 @@ export function registerHandlers(bot) {
           requestAccessKeyboard,
         );
       }
+      // Постійне посилання для QR-коду: t.me/<bot>?start=ask
+      if (ctx.payload === "ask") return ctx.reply(await requestAccess(ctx));
       return denyAccess(ctx);
     }
 
@@ -484,16 +487,12 @@ export function registerHandlers(bot) {
   // --- ГОСТЬОВИЙ ДОСТУП ---
   const lastAccessRequest = new Map();
 
-  bot.action("access_request", async (ctx) => {
+  // Надсилає запит адмінам; повертає текст відповіді людині
+  async function requestAccess(ctx) {
     const user = ctx.from;
-    if (await isUserAuthorized(user.id)) {
-      return ctx.answerCbQuery("У вас уже є доступ. Надішліть файл.", { show_alert: true });
-    }
     // shortcut: in-memory, resets on restart; enough to stop one person spamming admins
     if (Date.now() - (lastAccessRequest.get(user.id) ?? 0) < 10 * 60_000) {
-      return ctx.answerCbQuery("Запит уже надіслано, зачекайте на відповідь адміністратора.", {
-        show_alert: true,
-      });
+      return "Запит уже надіслано, зачекайте на відповідь адміністратора.";
     }
     lastAccessRequest.set(user.id, Date.now());
 
@@ -505,8 +504,15 @@ export function registerHandlers(bot) {
         [Markup.button.callback("❌ Відхилити", `guest_deny_${user.id}`)],
       ]),
     );
+    return "Запит надіслано адміністраторам. Я напишу, щойно вам дадуть доступ.";
+  }
+
+  bot.action("access_request", async (ctx) => {
+    if (await isUserAuthorized(ctx.from.id)) {
+      return ctx.answerCbQuery("У вас уже є доступ. Надішліть файл.", { show_alert: true });
+    }
     await ctx.answerCbQuery();
-    await ctx.reply("Запит надіслано адміністраторам. Я напишу, щойно вам дадуть доступ.");
+    await ctx.reply(await requestAccess(ctx));
   });
 
   async function requireAdmin(ctx) {
@@ -568,12 +574,27 @@ export function registerHandlers(bot) {
     }
   });
 
+  function inviteText(ctx, hours, limit) {
+    const { until, payload } = makeInvite(hours, limit);
+    return (
+      `🔗 Посилання для гостей, діє до ${kyivTime(until)}:\nhttps://t.me/${ctx.botInfo.username}?start=${payload}\n\n` +
+      `Скільки людей може скористатись: ${limit || "без ліміту"}. ` +
+      `Хто відкриє його до ${kyivTime(until)}, зможе друкувати до цього часу. ` +
+      `Про кожного нового гостя я напишу адміністраторам з кнопкою «Забрати доступ».`
+    );
+  }
+
   bot.command("invite", async (ctx) => {
     if (!(await isAdmin(ctx.from.id))) {
       return ctx.reply("Створювати посилання-запрошення можуть лише адміністратори.");
     }
+    const args = parseInviteArgs(ctx.payload);
+    if (args) return ctx.reply(inviteText(ctx, args.hours, args.limit));
     await ctx.reply(
-      "🔗 Посилання для гостей: скільки годин воно діятиме?",
+      "🔗 Посилання для гостей: скільки годин воно діятиме?\n\n" +
+        "Інші числа (від 1 до 99) можна написати одразу: /invite 6 25 — це 6 годин і 25 людей.\n\n" +
+        `Постійне посилання для QR-коду: https://t.me/${ctx.botInfo.username}?start=ask\n` +
+        "Воно доступу не дає, а надсилає вам запит від людини.",
       Markup.inlineKeyboard([
         GUEST_HOURS.map((h) => Markup.button.callback(`${h} год`, `guest_invite_${h}`)),
       ]),
@@ -594,16 +615,8 @@ export function registerHandlers(bot) {
 
   bot.action(/^guest_invite_(\d+)_(\d+)$/, async (ctx) => {
     if (!(await requireAdmin(ctx))) return;
-    const limit = Number(ctx.match[2]);
-    const { until, payload } = makeInvite(Number(ctx.match[1]), limit);
-    const link = `https://t.me/${ctx.botInfo.username}?start=${payload}`;
     await ctx.answerCbQuery();
-    await ctx.editMessageText(
-      `🔗 Посилання для гостей, діє до ${kyivTime(until)}:\n${link}\n\n` +
-        `Скільки людей може скористатись: ${limit || "без ліміту"}. ` +
-        `Хто відкриє його до ${kyivTime(until)}, зможе друкувати до цього часу. ` +
-        `Про кожного нового гостя я напишу адміністраторам з кнопкою «Забрати доступ».`,
-    );
+    await ctx.editMessageText(inviteText(ctx, Number(ctx.match[1]), Number(ctx.match[2])));
   });
 
   // --- ВИБІР ТИПУ ---
