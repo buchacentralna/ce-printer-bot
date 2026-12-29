@@ -50,7 +50,8 @@ async function getLogSheetId() {
 }
 
 const USERS_SHEET = "Користувачі";
-const PERMANENT_ROLES = ["Адмін", "Авторизований"];
+const AUTHORIZED_ROLE = "Авторизований";
+const PERMANENT_ROLES = ["Адмін", AUTHORIZED_ROLE];
 const TEMP_ROLE = "Тимчасовий";
 const NO_ACCESS_ROLE = "Гість";
 
@@ -192,7 +193,17 @@ export function grantTemporaryAccess(telegramId, name, until, invite) {
   return result;
 }
 
+/**
+ * Дає доступ назавжди: роль "Авторизований". Забирається лише вручну в таблиці.
+ * @returns {Promise<"granted"|"permanent">}
+ */
+export function grantPermanentAccess(telegramId, name) {
+  return grantTemporaryAccess(telegramId, name, "");
+}
+
+// Порожній until — доступ назавжди
 async function grant(telegramId, name, until, invite) {
+  const role = until ? TEMP_ROLE : AUTHORIZED_ROLE;
   const rows = await getUserRows(true);
   const refused = checkGrant(
     rows.filter((row) => sameId(row, telegramId)),
@@ -213,7 +224,7 @@ async function grant(telegramId, name, until, invite) {
       requestBody: {
         valueInputOption: "RAW",
         data: [
-          { range: `${USERS_SHEET}!C${rowNumber}`, values: [[TEMP_ROLE]] },
+          { range: `${USERS_SHEET}!C${rowNumber}`, values: [[role]] },
           { range: `${USERS_SHEET}!E${rowNumber}`, values: [[until]] },
           { range: `${USERS_SHEET}!G${rowNumber}`, values: [[[...invites].join(" ")]] },
         ],
@@ -226,7 +237,7 @@ async function grant(telegramId, name, until, invite) {
       range: `${USERS_SHEET}!A:G`,
       valueInputOption: "RAW",
       insertDataOption: "INSERT_ROWS",
-      requestBody: { values: [[name, Number(telegramId), TEMP_ROLE, "", until, "", invite?.id ?? ""]] },
+      requestBody: { values: [[name, Number(telegramId), role, "", until, "", invite?.id ?? ""]] },
     });
     const rowNumber = Number(res.data.updates.updatedRange.match(/(\d+):/)[1]);
     // Формула "Page counter" копіюється з D2, щоб посилання на B підлаштувались під новий рядок

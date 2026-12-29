@@ -12,6 +12,7 @@ import {
   isUserAuthorized,
   logPrintAction,
   getAdminsList,
+  grantPermanentAccess,
   grantTemporaryAccess,
   revokeTemporaryAccess,
 } from "../gsheets/index.js";
@@ -373,6 +374,15 @@ function denyAccess(ctx) {
   );
 }
 
+const permanentButton = (userId) => Markup.button.callback("♾ Назавжди", `guest_permanent_${userId}`);
+
+// Кнопки під повідомленням про виданий тимчасовий доступ
+const guestKeyboard = (userId) =>
+  Markup.inlineKeyboard([
+    [Markup.button.callback("⛔ Забрати доступ", `guest_revoke_${userId}`)],
+    [permanentButton(userId)],
+  ]);
+
 // Видає доступ за посиланням і показує адмінам кнопку, щоб його забрати
 async function grantByInvite(ctx, user, invite) {
   const untilMs = invite.until;
@@ -381,7 +391,7 @@ async function grantByInvite(ctx, user, invite) {
     await notifyAdmins(
       ctx,
       `👤 Гість отримав доступ за посиланням до ${kyivTime(untilMs)}:\n${describeUser(user)}`,
-      Markup.inlineKeyboard([[Markup.button.callback("⛔ Забрати доступ", `guest_revoke_${user.id}`)]]),
+      guestKeyboard(user.id),
     );
   }
   return result;
@@ -501,6 +511,7 @@ export function registerHandlers(bot) {
       `🙋 Запит на доступ до друку:\n${describeUser(user)}\n\nНа скільки дати доступ?`,
       Markup.inlineKeyboard([
         GUEST_HOURS.map((h) => Markup.button.callback(`${h} год`, `guest_grant_${user.id}_${h}`)),
+        [permanentButton(user.id)],
         [Markup.button.callback("❌ Відхилити", `guest_deny_${user.id}`)],
       ]),
     );
@@ -536,11 +547,30 @@ export function registerHandlers(bot) {
     await ctx.answerCbQuery("Доступ надано");
     await ctx.editMessageText(
       `${requestText}\n\n✅ ${ctx.from.first_name} дав доступ до ${kyivTime(until)}`,
-      Markup.inlineKeyboard([[Markup.button.callback("⛔ Забрати доступ", `guest_revoke_${userId}`)]]),
+      guestKeyboard(userId),
     );
     await ctx.telegram
       .sendMessage(userId, `✅ Вам надано доступ до друку до ${kyivTime(until)}. Натисніть /start, щоб почати.`)
       .catch(() => {});
+  });
+
+  bot.action(/^guest_permanent_(\d+)$/, async (ctx) => {
+    if (!(await requireAdmin(ctx))) return;
+    const userId = ctx.match[1];
+    const user = await ctx.telegram.getChat(userId).catch(() => ({ id: userId }));
+    const granted = (await grantPermanentAccess(userId, describeUser(user))) === "granted";
+    await ctx.answerCbQuery(granted ? "Доступ надано назавжди" : undefined);
+    await ctx.editMessageText(
+      `${ctx.callbackQuery.message.text}\n\n` +
+        (granted
+          ? `♾ ${ctx.from.first_name} дав постійний доступ. Забрати його можна в таблиці «Користувачі»: роль «Гість».`
+          : "ℹ️ У цієї людини вже є постійний доступ."),
+    );
+    if (granted) {
+      await ctx.telegram
+        .sendMessage(userId, "✅ Вам надано постійний доступ до друку. Натисніть /start, щоб почати.")
+        .catch(() => {});
+    }
   });
 
   bot.action(/^guest_deny_(\d+)$/, async (ctx) => {
